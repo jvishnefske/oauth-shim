@@ -1,0 +1,42 @@
+[package]
+name = "oauth-shim-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "cargo-fuzz targets for oauth-shim's redirect validation and escaping helpers (see README.md)"
+
+[package.metadata]
+cargo-fuzz = true
+
+# not part of the main package: built only by `cargo +nightly fuzz`
+[workspace]
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
+oauth-shim = { path = ".." }
+url = "2.5"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[bin]]
+name = "return_to"
+path = "fuzz_targets/return_to.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "forwarded_url"
+path = "fuzz_targets/forwarded_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html_escape"
+path = "fuzz_targets/html_escape.rs"
+test = false
+doc = false
+bench = false

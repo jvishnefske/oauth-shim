@@ -19,10 +19,10 @@ use axum::{
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use oauth2::reqwest::async_http_client;
-use oauth2::url::{form_urlencoded, Url};
 use oauth2::{
     AuthorizationCode, CsrfToken, PkceCodeChallenge, PkceCodeVerifier, Scope, TokenResponse,
 };
+use oauth_shim::{html_escape, original_url, urlencode};
 use providers::{Provider, ProviderConfig};
 use rand::RngCore;
 use rusqlite::Connection;
@@ -71,7 +71,8 @@ fn load_state() -> Shared {
     let base_url = env_opt("BASE_URL").unwrap_or_else(|| "http://localhost:8080".to_string());
     let base_url = base_url.trim_end_matches('/').to_string();
     let db_path = env_opt("DB_PATH").unwrap_or_else(|| "/data/shim.db".to_string());
-    let cookie_domain = env_opt("COOKIE_DOMAIN").map(|d| d.trim_start_matches('.').to_string());
+    let cookie_domain =
+        env_opt("COOKIE_DOMAIN").and_then(|d| oauth_shim::normalize_cookie_domain(&d));
     let verify_requires_admin = env_opt("VERIFY_REQUIRE_ADMIN")
         .map(|v| v != "false" && v != "0")
         .unwrap_or(true);
@@ -164,38 +165,15 @@ async fn main() {
         .expect("server error");
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn urlencode(s: &str) -> String {
-    form_urlencoded::byte_serialize(s.as_bytes()).collect()
-}
-
 /// Accept a return-to URL only if it points at our own host or a subdomain of
 /// COOKIE_DOMAIN, to prevent use as an open redirector.
 fn validate_return_to(state: &AppState, rd: &str) -> Option<String> {
-    let url = Url::parse(rd).ok()?;
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return None;
+    let accepted =
+        oauth_shim::validate_return_to(&state.base_url, state.cookie_domain.as_deref(), rd);
+    if accepted.is_none() {
+        tracing::warn!("rejected return-to URL outside allowed domain: {rd:?}");
     }
-    let host = url.host_str()?.to_lowercase();
-    let own_host = Url::parse(&state.base_url).ok()?.host_str()?.to_lowercase();
-    let allowed = host == own_host
-        || state
-            .cookie_domain
-            .as_deref()
-            .map(|d| host == d || host.ends_with(&format!(".{d}")))
-            .unwrap_or(false);
-    if allowed {
-        Some(url.to_string())
-    } else {
-        tracing::warn!("rejected return-to URL outside allowed domain: {rd}");
-        None
-    }
+    accepted
 }
 
 #[derive(Deserialize, Default)]
@@ -489,13 +467,11 @@ async fn verify(State(state): State<Shared>, headers: HeaderMap, jar: CookieJar)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string)
             };
-            let original = match (hv("x-forwarded-proto"), hv("x-forwarded-host")) {
-                (Some(proto), Some(host)) => Some(format!(
-                    "{proto}://{host}{}",
-                    hv("x-forwarded-uri").unwrap_or_else(|| "/".to_string())
-                )),
-                _ => None,
-            };
+            let original = original_url(
+                hv("x-forwarded-proto").as_deref(),
+                hv("x-forwarded-host").as_deref(),
+                hv("x-forwarded-uri").as_deref(),
+            );
             let rd = original
                 .as_deref()
                 .and_then(|r| validate_return_to(&state, r))

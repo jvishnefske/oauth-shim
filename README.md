@@ -52,6 +52,7 @@ Intended use: sit in front of (or beside) an internal tool that needs "log in as
 - **GitHub email**: falls back to the *verified primary* address from `/user/emails`; unverified addresses never grant admin.
 - **Container hardening**: static musl binary in a `scratch` image, non-root (`65534`), `read_only` rootfs, all capabilities dropped; TLS roots are compiled in (webpki), so no system CA store is needed.
 - SQLite runs in WAL mode with foreign keys on; all queries are parameterized.
+- **No open redirects**: a return-to URL (`?rd=` or the ForwardAuth `X-Forwarded-*` URL) is followed only if it is `http`/`https`, has no userinfo, and points at the shim's own host or at `COOKIE_DOMAIN` or a subdomain of it. These checks and the HTML escaping live in `src/lib.rs`, are unit tested, and are fuzzed (see `fuzz/README.md`).
 
 Limitations to know about: the pending-state map is in-memory, so run a single replica (or add sticky sessions); admin status is recomputed from `ADMIN_EMAILS` at each login; if you front this with a proxy, terminate TLS there and set `BASE_URL` to the https URL.
 
