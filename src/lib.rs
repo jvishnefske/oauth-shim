@@ -30,14 +30,27 @@ pub fn urlencode(s: &str) -> String {
 }
 
 /// Normalize a configured `COOKIE_DOMAIN`: lowercase, without leading or
-/// trailing dots. An empty result means "no cookie domain".
+/// trailing dots. Anything that is not then a valid DNS name (an empty value
+/// included) means "no cookie domain".
 pub fn normalize_cookie_domain(domain: &str) -> Option<String> {
     let d = domain.trim().trim_matches('.').to_ascii_lowercase();
-    if d.is_empty() {
-        None
-    } else {
-        Some(d)
-    }
+    is_dns_name(&d).then_some(d)
+}
+
+/// Is `name` a DNS host name in ASCII form: 1 to 253 characters, made of dot
+/// separated labels of 1 to 63 letters, digits or hyphens, none of which
+/// starts or ends with a hyphen? Internationalized names qualify in their
+/// `xn--` form, which is how the URL parser hands them over.
+pub fn is_dns_name(name: &str) -> bool {
+    (1..=253).contains(&name.len())
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
 }
 
 /// Accept a return-to URL only if it points at our own host or a subdomain of
@@ -69,6 +82,12 @@ pub fn validate_return_to(base_url: &str, cookie_domain: Option<&str>, rd: &str)
     };
     let domain = normalize_cookie_domain(cookie_domain?)?;
     let name = name.trim_end_matches('.');
+    // Only a well-formed DNS name may match by suffix. Hosts such as
+    // `..,..(..` have empty or odd labels that a plain suffix test would
+    // line up with a malformed cookie domain.
+    if !is_dns_name(name) {
+        return None;
+    }
     let under = name == domain
         || name
             .strip_suffix(domain.as_str())
@@ -198,6 +217,40 @@ mod tests {
         assert!(rd(Some(""), "https://evil.example./").is_none());
         assert!(rd(Some("."), "https://evil.example./").is_none());
         assert_eq!(normalize_cookie_domain("."), None);
+    }
+
+    #[test]
+    fn malformed_cookie_domain_is_ignored() {
+        // Found by the return_to fuzz target in CI.
+        assert_eq!(normalize_cookie_domain(".,..(."), None);
+        assert_eq!(rd(Some(".,..(."), "http:..,..(.."), None);
+        assert_eq!(normalize_cookie_domain("a..b"), None);
+        assert_eq!(normalize_cookie_domain("-example.com"), None);
+        assert_eq!(
+            normalize_cookie_domain(" .Example.COM. ").as_deref(),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn suffix_match_requires_a_dns_host() {
+        assert_eq!(rd(Some("example.com"), "https://a..example.com/"), None);
+        assert_eq!(rd(Some("example.com"), "https://a_b.example.com/"), None);
+        assert_eq!(
+            rd(Some("example.com"), "https://app.example.com/x").as_deref(),
+            Some("https://app.example.com/x")
+        );
+    }
+
+    #[test]
+    fn dns_name_limits() {
+        assert!(is_dns_name("a"));
+        assert!(is_dns_name("xn--bcher-kva.example"));
+        assert!(is_dns_name(&"a".repeat(63)));
+        assert!(!is_dns_name(&"a".repeat(64)));
+        assert!(!is_dns_name(""));
+        assert!(!is_dns_name("a-.b"));
+        assert!(!is_dns_name(&["a"; 128].join(".")));
     }
 
     #[test]

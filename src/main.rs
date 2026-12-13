@@ -71,8 +71,13 @@ fn load_state() -> Shared {
     let base_url = env_opt("BASE_URL").unwrap_or_else(|| "http://localhost:8080".to_string());
     let base_url = base_url.trim_end_matches('/').to_string();
     let db_path = env_opt("DB_PATH").unwrap_or_else(|| "/data/shim.db".to_string());
-    let cookie_domain =
-        env_opt("COOKIE_DOMAIN").and_then(|d| oauth_shim::normalize_cookie_domain(&d));
+    let cookie_domain = env_opt("COOKIE_DOMAIN").and_then(|d| {
+        let normalized = oauth_shim::normalize_cookie_domain(&d);
+        if normalized.is_none() {
+            tracing::warn!("COOKIE_DOMAIN is not a valid DNS name, ignoring it: {d:?}");
+        }
+        normalized
+    });
     let verify_requires_admin = env_opt("VERIFY_REQUIRE_ADMIN")
         .map(|v| v != "false" && v != "0")
         .unwrap_or(true);
