@@ -38,7 +38,7 @@ jobs:
         run: cargo test --locked
 
   # Line coverage via cargo-llvm-cov; lcov report is uploaded as an artifact.
-  # No --fail-under-lines gate yet: the crate currently has no tests (0%).
+  # No --fail-under-lines gate yet; unit tests cover the pure helpers in src/lib.rs.
   coverage:
     name: coverage
     runs-on: ubuntu-latest
