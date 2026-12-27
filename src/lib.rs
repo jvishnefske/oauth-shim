@@ -53,6 +53,33 @@ pub fn is_dns_name(name: &str) -> bool {
         })
 }
 
+/// Whether a browser keeps a `Secure` cookie that the shim sets when it is
+/// served from `base_url`.
+///
+/// The session cookie is always `Secure`. Browsers store such a cookie from an
+/// `https` origin, and from plain `http` only on a loopback host (`localhost`,
+/// `*.localhost`, `127.0.0.0/8`, `[::1]`), which they treat as a secure
+/// context for local development. Any other `base_url` can never hold a
+/// session, so the server refuses to start with it.
+pub fn secure_cookies_work(base_url: &str) -> bool {
+    let Ok(url) = Url::parse(base_url) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => url.host().is_some(),
+        "http" => match url.host() {
+            Some(Host::Domain(name)) => {
+                let name = name.trim_end_matches('.');
+                name == "localhost" || name.ends_with(".localhost")
+            }
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
 /// Accept a return-to URL only if it points at our own host or a subdomain of
 /// `cookie_domain`, to prevent use as an open redirector.
 ///
@@ -150,6 +177,29 @@ pub fn original_url(proto: Option<&str>, host: Option<&str>, uri: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secure_cookies_work_on_https_and_loopback_http() {
+        assert!(secure_cookies_work("https://auth.example.com"));
+        assert!(secure_cookies_work("https://auth.example.com:8443/base"));
+        assert!(secure_cookies_work("http://localhost:8080"));
+        assert!(secure_cookies_work("http://LOCALHOST:8080"));
+        assert!(secure_cookies_work("http://shim.localhost"));
+        assert!(secure_cookies_work("http://127.0.0.1:8080"));
+        assert!(secure_cookies_work("http://127.10.0.1"));
+        assert!(secure_cookies_work("http://[::1]:8080"));
+    }
+
+    #[test]
+    fn secure_cookies_never_work_on_plain_http_elsewhere() {
+        assert!(!secure_cookies_work("http://auth.example.com"));
+        assert!(!secure_cookies_work("http://localhost.example.com"));
+        assert!(!secure_cookies_work("http://10.0.0.5:8080"));
+        assert!(!secure_cookies_work("http://[2001:db8::1]"));
+        assert!(!secure_cookies_work("ftp://localhost"));
+        assert!(!secure_cookies_work("not a url"));
+        assert!(!secure_cookies_work(""));
+    }
 
     const BASE: &str = "https://auth.example.com";
 

@@ -44,7 +44,6 @@ struct AppState {
     db: Mutex<Connection>,
     http: reqwest::Client,
     base_url: String,
-    cookie_secure: bool,
     /// e.g. "example.com" to share the session across *.example.com.
     cookie_domain: Option<String>,
     /// If true (default), /auth/verify requires is_admin, not just a login.
@@ -70,6 +69,14 @@ fn random_token() -> String {
 fn load_state() -> Shared {
     let base_url = env_opt("BASE_URL").unwrap_or_else(|| "http://localhost:8080".to_string());
     let base_url = base_url.trim_end_matches('/').to_string();
+    if !oauth_shim::secure_cookies_work(&base_url) {
+        // The session cookie is always `Secure`; a browser would drop it here and
+        // no sign-in could ever stick.
+        tracing::error!(
+            "BASE_URL must be an https:// URL (or http:// on localhost for development): {base_url:?}"
+        );
+        std::process::exit(2);
+    }
     let db_path = env_opt("DB_PATH").unwrap_or_else(|| "/data/shim.db".to_string());
     let cookie_domain = env_opt("COOKIE_DOMAIN").and_then(|d| {
         let normalized = oauth_shim::normalize_cookie_domain(&d);
@@ -126,7 +133,6 @@ fn load_state() -> Shared {
     Arc::new(AppState {
         db: Mutex::new(conn),
         http,
-        cookie_secure: base_url.starts_with("https://"),
         cookie_domain,
         verify_requires_admin,
         base_url,
@@ -380,7 +386,7 @@ async fn callback(
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
-        .secure(state.cookie_secure)
+        .secure(true)
         .max_age(time::Duration::seconds(db::SESSION_TTL_SECS));
     if let Some(domain) = &state.cookie_domain {
         cookie = cookie.domain(domain.clone());
@@ -509,7 +515,12 @@ async fn logout(State(state): State<Shared>, jar: CookieJar) -> (CookieJar, Redi
         let conn = state.db.lock().expect("db lock poisoned");
         let _ = db::delete_session(&conn, &token);
     }
-    let mut removal = Cookie::build((SESSION_COOKIE, "")).path("/");
+    // Same attributes as the cookie set at sign-in, so the browser matches and clears it.
+    let mut removal = Cookie::build((SESSION_COOKIE, ""))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(true);
     if let Some(domain) = &state.cookie_domain {
         removal = removal.domain(domain.clone());
     }

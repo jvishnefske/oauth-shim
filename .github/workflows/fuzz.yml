@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [return_to, forwarded_url, html_escape]
+        target: [return_to, forwarded_url, html_escape, secure_cookies]
     defaults:
       run:
         working-directory: fuzz
