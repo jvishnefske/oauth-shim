@@ -9,6 +9,10 @@
 
 mod db;
 mod providers;
+// Mock OAuth provider for the unit tests; kept under tests/ with the other test code.
+#[cfg(test)]
+#[path = "../tests/support/mock_provider.rs"]
+mod test_support;
 
 use axum::{
     extract::{Path, Query, State},
@@ -67,7 +71,13 @@ fn random_token() -> String {
 }
 
 fn load_state() -> Shared {
-    let base_url = env_opt("BASE_URL").unwrap_or_else(|| "http://localhost:8080".to_string());
+    load_state_from(&env_opt)
+}
+
+/// Build the shared state from configuration looked up by `env` (the process
+/// environment in production, a fixed map in tests).
+fn load_state_from(env: &dyn Fn(&str) -> Option<String>) -> Shared {
+    let base_url = env("BASE_URL").unwrap_or_else(|| "http://localhost:8080".to_string());
     let base_url = base_url.trim_end_matches('/').to_string();
     if !oauth_shim::secure_cookies_work(&base_url) {
         // The session cookie is always `Secure`; a browser would drop it here and
@@ -77,19 +87,19 @@ fn load_state() -> Shared {
         );
         std::process::exit(2);
     }
-    let db_path = env_opt("DB_PATH").unwrap_or_else(|| "/data/shim.db".to_string());
-    let cookie_domain = env_opt("COOKIE_DOMAIN").and_then(|d| {
+    let db_path = env("DB_PATH").unwrap_or_else(|| "/data/shim.db".to_string());
+    let cookie_domain = env("COOKIE_DOMAIN").and_then(|d| {
         let normalized = oauth_shim::normalize_cookie_domain(&d);
         if normalized.is_none() {
             tracing::warn!("COOKIE_DOMAIN is not a valid DNS name, ignoring it: {d:?}");
         }
         normalized
     });
-    let verify_requires_admin = env_opt("VERIFY_REQUIRE_ADMIN")
+    let verify_requires_admin = env("VERIFY_REQUIRE_ADMIN")
         .map(|v| v != "false" && v != "0")
         .unwrap_or(true);
 
-    let admin_emails: HashSet<String> = env_opt("ADMIN_EMAILS")
+    let admin_emails: HashSet<String> = env("ADMIN_EMAILS")
         .unwrap_or_default()
         .split(',')
         .map(|s| s.trim().to_lowercase())
@@ -100,22 +110,24 @@ fn load_state() -> Shared {
     }
 
     let mut providers = HashMap::new();
-    for (name, id_var, secret_var) in [
-        ("google", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"),
+    for (provider, id_var, secret_var) in [
+        (Provider::Google, "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"),
         (
-            "microsoft",
+            Provider::Microsoft,
             "MICROSOFT_CLIENT_ID",
             "MICROSOFT_CLIENT_SECRET",
         ),
-        ("github", "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"),
+        (Provider::Github, "GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"),
     ] {
-        match (env_opt(id_var), env_opt(secret_var)) {
+        let name = provider.as_str();
+        match (env(id_var), env(secret_var)) {
             (Some(client_id), Some(client_secret)) => {
                 providers.insert(
                     name,
                     ProviderConfig {
                         client_id,
                         client_secret,
+                        endpoints: provider.endpoints(),
                     },
                 );
                 tracing::info!("provider enabled: {name}");
@@ -153,7 +165,20 @@ async fn main() {
     let state = load_state();
     let listen = env_opt("LISTEN_ADDR").unwrap_or_else(|| "0.0.0.0:8080".to_string());
 
-    let app = Router::new()
+    let listener = tokio::net::TcpListener::bind(&listen)
+        .await
+        .expect("failed to bind listen address");
+    tracing::info!("listening on {listen}");
+    axum::serve(listener, app(state))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .expect("server error");
+}
+
+fn app(state: Shared) -> Router {
+    Router::new()
         .route("/", get(index))
         .route("/healthz", get(|| async { "ok" }))
         .route("/whoami", get(whoami))
@@ -162,18 +187,7 @@ async fn main() {
         .route("/auth/:provider/callback", get(callback))
         .route("/admin", get(admin))
         .route("/logout", post(logout))
-        .with_state(state);
-
-    let listener = tokio::net::TcpListener::bind(&listen)
-        .await
-        .expect("failed to bind listen address");
-    tracing::info!("listening on {listen}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .expect("server error");
+        .with_state(state)
 }
 
 /// Accept a return-to URL only if it points at our own host or a subdomain of
@@ -247,7 +261,7 @@ async fn login(
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "provider not configured"))?;
 
     let redirect_uri = format!("{}/auth/{}/callback", state.base_url, provider.as_str());
-    let client = providers::build_client(provider, cfg, &redirect_uri)
+    let client = providers::build_client(cfg, &redirect_uri)
         .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "bad provider config"))?;
 
     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
@@ -329,7 +343,7 @@ async fn callback(
     };
 
     let redirect_uri = format!("{}/auth/{}/callback", state.base_url, provider.as_str());
-    let client = providers::build_client(provider, cfg, &redirect_uri)
+    let client = providers::build_client(cfg, &redirect_uri)
         .map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "bad provider config"))?;
 
     let token = client
@@ -342,12 +356,17 @@ async fn callback(
             err(StatusCode::BAD_GATEWAY, "token exchange failed")
         })?;
 
-    let identity = providers::fetch_identity(&state.http, provider, token.access_token().secret())
-        .await
-        .map_err(|e| {
-            tracing::warn!("{e}");
-            err(StatusCode::BAD_GATEWAY, "failed to fetch user identity")
-        })?;
+    let identity = providers::fetch_identity(
+        &state.http,
+        provider,
+        &cfg.endpoints,
+        token.access_token().secret(),
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!("{e}");
+        err(StatusCode::BAD_GATEWAY, "failed to fetch user identity")
+    })?;
 
     let is_admin = identity
         .email
@@ -529,4 +548,627 @@ async fn logout(State(state): State<Shared>, jar: CookieJar) -> (CookieJar, Redi
 
 fn err(status: StatusCode, msg: &'static str) -> Response {
     (status, msg).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support;
+    use axum::body::Body;
+    use axum::http::{header, Request};
+    use oauth2::url::Url;
+    use tower::ServiceExt;
+
+    const BASE: &str = "https://auth.example.com";
+
+    struct Setup {
+        cookie_domain: Option<&'static str>,
+        verify_requires_admin: bool,
+        providers: Vec<(Provider, providers::Endpoints)>,
+    }
+
+    impl Default for Setup {
+        fn default() -> Self {
+            Setup {
+                cookie_domain: Some("example.com"),
+                verify_requires_admin: true,
+                providers: Vec::new(),
+            }
+        }
+    }
+
+    fn state(setup: Setup) -> Shared {
+        let providers = setup
+            .providers
+            .into_iter()
+            .map(|(p, endpoints)| {
+                (
+                    p.as_str(),
+                    ProviderConfig {
+                        client_id: format!("{}-client", p.as_str()),
+                        client_secret: "s3cret".into(),
+                        endpoints,
+                    },
+                )
+            })
+            .collect();
+        Arc::new(AppState {
+            db: Mutex::new(db::open(":memory:").expect("in-memory db")),
+            http: reqwest::Client::new(),
+            base_url: BASE.to_string(),
+            cookie_domain: setup.cookie_domain.map(str::to_string),
+            verify_requires_admin: setup.verify_requires_admin,
+            admin_emails: ["ada@example.com".to_string()].into_iter().collect(),
+            providers,
+            pending: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Log a user in directly in the database; returns the session cookie header.
+    fn session(state: &AppState, email: &str, admin: bool) -> String {
+        let conn = state.db.lock().expect("db");
+        let user = db::upsert_user(&conn, "github", email, Some(email), Some("Tess <T>"), admin)
+            .expect("user");
+        let token = format!("tok-{email}");
+        db::create_session(&conn, user.id, &token).expect("session");
+        format!("{SESSION_COOKIE}={token}")
+    }
+
+    async fn send(state: &Shared, req: Request<Body>) -> Response {
+        app(state.clone()).oneshot(req).await.expect("infallible")
+    }
+
+    async fn get(state: &Shared, uri: &str, cookie: Option<&str>) -> Response {
+        let mut req = Request::builder().uri(uri);
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        send(state, req.body(Body::empty()).expect("request")).await
+    }
+
+    async fn body(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    fn location(resp: &Response) -> &str {
+        resp.headers()
+            .get(header::LOCATION)
+            .expect("location header")
+            .to_str()
+            .expect("ascii location")
+    }
+
+    fn set_cookie(resp: &Response) -> String {
+        resp.headers()
+            .get(header::SET_COOKIE)
+            .expect("set-cookie header")
+            .to_str()
+            .expect("ascii cookie")
+            .to_string()
+    }
+
+    fn env_map(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |k: &str| map.get(k).filter(|v| !v.is_empty()).cloned()
+    }
+
+    #[test]
+    fn configuration_comes_from_the_environment() {
+        let env = env_map(&[
+            ("BASE_URL", "https://login.example.org/"),
+            ("DB_PATH", ":memory:"),
+            ("COOKIE_DOMAIN", ".Example.org"),
+            ("VERIFY_REQUIRE_ADMIN", "false"),
+            ("ADMIN_EMAILS", " Ada@Example.com , ,bob@example.com"),
+            ("GOOGLE_CLIENT_ID", "gid"),
+            ("GOOGLE_CLIENT_SECRET", "gsecret"),
+            ("GITHUB_CLIENT_ID", "only-an-id"),
+        ]);
+        let s = load_state_from(&env);
+        assert_eq!(s.base_url, "https://login.example.org");
+        assert!(oauth_shim::secure_cookies_work(&s.base_url));
+        assert_eq!(s.cookie_domain.as_deref(), Some("example.org"));
+        assert!(!s.verify_requires_admin);
+        let mut admins: Vec<_> = s.admin_emails.iter().cloned().collect();
+        admins.sort();
+        assert_eq!(admins, ["ada@example.com", "bob@example.com"]);
+        assert_eq!(s.providers.len(), 1, "github lacks a secret");
+        let google = &s.providers["google"];
+        assert_eq!(google.client_id, "gid");
+        assert_eq!(google.endpoints, Provider::Google.endpoints());
+    }
+
+    #[test]
+    fn configuration_defaults_are_safe() {
+        let s = load_state_from(&env_map(&[
+            ("DB_PATH", ":memory:"),
+            ("COOKIE_DOMAIN", "not a domain"),
+        ]));
+        assert_eq!(s.base_url, "http://localhost:8080");
+        assert!(
+            oauth_shim::secure_cookies_work(&s.base_url),
+            "the default base URL is loopback http, where Secure cookies work"
+        );
+        assert_eq!(s.cookie_domain, None, "an invalid domain is ignored");
+        assert!(s.verify_requires_admin);
+        assert!(s.admin_emails.is_empty());
+        assert!(s.providers.is_empty());
+
+        for (value, requires) in [("0", false), ("true", true), ("yes", true)] {
+            let s = load_state_from(&env_map(&[
+                ("DB_PATH", ":memory:"),
+                ("VERIFY_REQUIRE_ADMIN", value),
+            ]));
+            assert_eq!(s.verify_requires_admin, requires, "{value}");
+        }
+    }
+
+    #[test]
+    fn session_tokens_are_random_hex() {
+        let a = random_token();
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(a, random_token());
+    }
+
+    #[tokio::test]
+    async fn healthz_answers_ok() {
+        let s = state(Setup::default());
+        let resp = get(&s, "/healthz", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body(resp).await, "ok");
+    }
+
+    #[tokio::test]
+    async fn index_offers_configured_providers_and_keeps_a_valid_return_url() {
+        let s = state(Setup {
+            providers: vec![
+                (Provider::Google, Provider::Google.endpoints()),
+                (Provider::Github, Provider::Github.endpoints()),
+            ],
+            ..Setup::default()
+        });
+        let page = body(get(&s, "/?rd=https%3A%2F%2Fci.example.com%2Fjob", None).await).await;
+        assert!(page.contains(
+            "<a href=\"/auth/google/login?rd=https%3A%2F%2Fci.example.com%2Fjob\">Sign in with google</a>"
+        ));
+        assert!(page.contains("/auth/github/login?rd="));
+        assert!(!page.contains("microsoft"));
+
+        let page = body(get(&s, "/?rd=https%3A%2F%2Fevil.test%2F", None).await).await;
+        assert!(page.contains("<a href=\"/auth/google/login\">"), "{page}");
+        assert!(!page.contains("evil.test"));
+    }
+
+    #[tokio::test]
+    async fn index_without_providers_says_so() {
+        let s = state(Setup::default());
+        let page = body(get(&s, "/", None).await).await;
+        assert!(page.contains("No providers configured."));
+    }
+
+    #[tokio::test]
+    async fn index_shows_the_signed_in_user_escaped() {
+        let s = state(Setup::default());
+        let admin = session(&s, "ada@example.com", true);
+        let page = body(get(&s, "/", Some(&admin)).await).await;
+        assert!(page.contains("Signed in as <b>ada@example.com</b> via github — admin"));
+        assert!(page.contains("action=\"/logout\""));
+
+        let user = session(&s, "<b>@example.com", false);
+        let page = body(get(&s, "/", Some(&user)).await).await;
+        assert!(page.contains("Signed in as <b>&lt;b&gt;@example.com</b> via github</p>"));
+
+        let stale = body(get(&s, "/", Some("shim_session=unknown")).await).await;
+        assert!(
+            stale.contains("No providers configured."),
+            "unknown token = logged out"
+        );
+    }
+
+    #[tokio::test]
+    async fn whoami_reports_the_session() {
+        let s = state(Setup::default());
+        let resp = get(&s, "/whoami", None).await;
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        let anon: serde_json::Value = serde_json::from_str(&body(resp).await).expect("json");
+        assert_eq!(
+            anon,
+            serde_json::json!({"authenticated": false, "email": null, "name": null,
+                               "provider": null, "is_admin": false})
+        );
+
+        let cookie = session(&s, "ada@example.com", true);
+        let me: serde_json::Value =
+            serde_json::from_str(&body(get(&s, "/whoami", Some(&cookie)).await).await)
+                .expect("json");
+        assert_eq!(
+            me,
+            serde_json::json!({"authenticated": true, "email": "ada@example.com",
+                               "name": "Tess <T>", "provider": "github", "is_admin": true})
+        );
+    }
+
+    async fn verify_with(s: &Shared, cookie: Option<&str>, forwarded: &[(&str, &str)]) -> Response {
+        let mut req = Request::builder().uri("/auth/verify");
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        for (k, v) in forwarded {
+            req = req.header(*k, *v);
+        }
+        send(s, req.body(Body::empty()).expect("request")).await
+    }
+
+    #[tokio::test]
+    async fn verify_passes_admins_with_identity_headers() {
+        let s = state(Setup::default());
+        let cookie = session(&s, "ada@example.com", true);
+        let resp = verify_with(&s, Some(&cookie), &[]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["X-Auth-User"], "ada@example.com");
+        assert_eq!(resp.headers()["X-Auth-Name"], "Tess <T>");
+        assert_eq!(resp.headers()["X-Auth-Provider"], "github");
+    }
+
+    #[tokio::test]
+    async fn verify_forbids_non_admins_unless_configured_otherwise() {
+        let strict = state(Setup::default());
+        let cookie = session(&strict, "bob@example.com", false);
+        assert_eq!(
+            verify_with(&strict, Some(&cookie), &[]).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let open = state(Setup {
+            verify_requires_admin: false,
+            ..Setup::default()
+        });
+        let cookie = session(&open, "bob@example.com", false);
+        let resp = verify_with(&open, Some(&cookie), &[]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["X-Auth-User"], "bob@example.com");
+    }
+
+    #[tokio::test]
+    async fn verify_sends_anonymous_users_to_login_and_back() {
+        let s = state(Setup::default());
+        let resp = verify_with(
+            &s,
+            None,
+            &[
+                ("x-forwarded-proto", "https"),
+                ("x-forwarded-host", "grafana.example.com"),
+                ("x-forwarded-uri", "/d/abc?x=1"),
+            ],
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            location(&resp),
+            "https://auth.example.com/?rd=https%3A%2F%2Fgrafana.example.com%2Fd%2Fabc%3Fx%3D1"
+        );
+
+        // A forwarded host outside the cookie domain is not a valid return URL.
+        let resp = verify_with(
+            &s,
+            None,
+            &[
+                ("x-forwarded-proto", "https"),
+                ("x-forwarded-host", "evil.test"),
+            ],
+        )
+        .await;
+        assert_eq!(location(&resp), "https://auth.example.com/");
+
+        let resp = verify_with(&s, None, &[]).await;
+        assert_eq!(location(&resp), "https://auth.example.com/");
+    }
+
+    #[tokio::test]
+    async fn admin_page_needs_an_admin_session() {
+        let s = state(Setup::default());
+        let resp = get(&s, "/admin", None).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/");
+
+        let bob = session(&s, "bob@example.com", false);
+        assert_eq!(
+            get(&s, "/admin", Some(&bob)).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let ada = session(&s, "ada@example.com", true);
+        let page = body(get(&s, "/admin", Some(&ada)).await).await;
+        assert!(page.contains("Hello, <b>Tess &lt;T&gt;</b>. You are an admin (via github)."));
+    }
+
+    #[tokio::test]
+    async fn logout_ends_the_session_and_clears_the_cookie() {
+        let s = state(Setup::default());
+        let cookie = session(&s, "ada@example.com", true);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/logout")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .expect("request");
+        let resp = send(&s, req).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/");
+        let removal = set_cookie(&resp);
+        assert!(removal.starts_with("shim_session="), "{removal}");
+        assert!(removal.contains("Domain=example.com"), "{removal}");
+        assert!(removal.contains("Max-Age=0"), "{removal}");
+
+        let after = body(get(&s, "/whoami", Some(&cookie)).await).await;
+        assert!(after.contains("\"authenticated\":false"), "{after}");
+    }
+
+    #[tokio::test]
+    async fn logout_without_a_cookie_domain_clears_a_host_cookie() {
+        let s = state(Setup {
+            cookie_domain: None,
+            ..Setup::default()
+        });
+        let cookie = session(&s, "ada@example.com", true);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/logout")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .expect("request");
+        let removal = set_cookie(&send(&s, req).await);
+        assert!(removal.starts_with("shim_session="), "{removal}");
+        assert!(!removal.contains("Domain="), "{removal}");
+    }
+
+    #[tokio::test]
+    async fn logout_without_a_session_still_redirects() {
+        let s = state(Setup {
+            cookie_domain: None,
+            ..Setup::default()
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/logout")
+            .body(Body::empty())
+            .expect("request");
+        let resp = send(&s, req).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/");
+        assert!(
+            resp.headers().get(header::SET_COOKIE).is_none(),
+            "nothing to clear without a session cookie"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_rejects_unknown_and_unconfigured_providers() {
+        let s = state(Setup::default());
+        for uri in ["/auth/facebook/login", "/auth/github/login"] {
+            assert_eq!(
+                get(&s, uri, None).await.status(),
+                StatusCode::NOT_FOUND,
+                "{uri}"
+            );
+        }
+        for uri in ["/auth/facebook/callback", "/auth/github/callback"] {
+            assert_eq!(
+                get(&s, uri, None).await.status(),
+                StatusCode::NOT_FOUND,
+                "{uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn login_with_a_broken_provider_config_is_a_server_error() {
+        let mut endpoints = Provider::Google.endpoints();
+        endpoints.auth = "not a url".into();
+        let s = state(Setup {
+            providers: vec![(Provider::Google, endpoints)],
+            ..Setup::default()
+        });
+        let resp = get(&s, "/auth/google/login", None).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// Start a login and return the `state` the provider would echo back.
+    async fn start_login(s: &Shared, provider: &str, rd: Option<&str>) -> String {
+        let uri = match rd {
+            Some(rd) => format!("/auth/{provider}/login?rd={}", urlencode(rd)),
+            None => format!("/auth/{provider}/login"),
+        };
+        let resp = get(s, &uri, None).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let url = Url::parse(location(&resp)).expect("absolute consent URL");
+        let pairs: HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs["client_id"], format!("{provider}-client"));
+        assert_eq!(
+            pairs["redirect_uri"],
+            format!("{BASE}/auth/{provider}/callback")
+        );
+        assert_eq!(pairs["code_challenge_method"], "S256");
+        assert!(url.path().ends_with("/authorize"));
+        pairs["state"].clone()
+    }
+
+    async fn mock_state(setup: Setup) -> (Shared, String) {
+        let base = test_support::spawn().await;
+        let s = state(Setup {
+            providers: vec![
+                (Provider::Google, test_support::oidc(&base)),
+                (Provider::Github, test_support::github(&base)),
+            ],
+            ..setup
+        });
+        (s, base)
+    }
+
+    #[tokio::test]
+    async fn full_login_sets_a_session_and_returns_to_the_original_page() {
+        let (s, _) = mock_state(Setup::default()).await;
+        let csrf = start_login(&s, "google", Some("https://ci.example.com/job/1")).await;
+        let resp = get(
+            &s,
+            &format!("/auth/google/callback?code=good&state={csrf}"),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "https://ci.example.com/job/1");
+        let cookie = set_cookie(&resp);
+        for attr in [
+            "HttpOnly",
+            "SameSite=Lax",
+            "Secure",
+            "Path=/",
+            "Domain=example.com",
+        ] {
+            assert!(cookie.contains(attr), "{attr} missing from {cookie}");
+        }
+        let pair = cookie.split(';').next().expect("name=value").to_string();
+
+        // ada@example.com is in ADMIN_EMAILS, so the new session is an admin.
+        let page = body(get(&s, "/admin", Some(&pair)).await).await;
+        assert!(page.contains("Hello, <b>Ada &lt;Admin&gt;</b>"), "{page}");
+        assert!(page.contains("(via google)"));
+
+        // The state is single use.
+        let replay = get(
+            &s,
+            &format!("/auth/google/callback?code=good&state={csrf}"),
+            None,
+        )
+        .await;
+        assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn github_login_without_return_url_lands_on_admin_as_non_admin() {
+        let (s, _) = mock_state(Setup {
+            cookie_domain: None,
+            ..Setup::default()
+        })
+        .await;
+        let csrf = start_login(&s, "github", None).await;
+        let resp = get(
+            &s,
+            &format!("/auth/github/callback?code=good&state={csrf}"),
+            None,
+        )
+        .await;
+        assert_eq!(location(&resp), "/admin");
+        let cookie = set_cookie(&resp);
+        assert!(!cookie.contains("Domain="), "{cookie}");
+        let pair = cookie.split(';').next().expect("name=value").to_string();
+        let me = body(get(&s, "/whoami", Some(&pair)).await).await;
+        assert!(me.contains("\"email\":\"octo@example.com\""), "{me}");
+        assert!(me.contains("\"is_admin\":false"), "{me}");
+    }
+
+    #[tokio::test]
+    async fn callback_rejects_bad_requests() {
+        let (s, _) = mock_state(Setup::default()).await;
+        let csrf = start_login(&s, "google", None).await;
+        for (query, why) in [
+            ("error=access_denied&error_description=no", "provider error"),
+            ("state=x", "missing code"),
+            ("code=good", "missing state"),
+            ("code=good&state=forged", "unknown state"),
+        ] {
+            let resp = get(&s, &format!("/auth/google/callback?{query}"), None).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{why}");
+        }
+        // A state issued for google is not valid at github's callback.
+        let resp = get(
+            &s,
+            &format!("/auth/github/callback?code=good&state={csrf}"),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn expired_state_is_rejected() {
+        let (s, _) = mock_state(Setup::default()).await;
+        let csrf = start_login(&s, "google", None).await;
+        s.pending
+            .lock()
+            .expect("pending")
+            .get_mut(&csrf)
+            .expect("pending login")
+            .expires_at = db::now() - 1;
+        let resp = get(
+            &s,
+            &format!("/auth/google/callback?code=good&state={csrf}"),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_new_login_drops_stale_pending_states() {
+        let (s, _) = mock_state(Setup::default()).await;
+        let old = start_login(&s, "google", None).await;
+        s.pending
+            .lock()
+            .expect("pending")
+            .get_mut(&old)
+            .expect("pending login")
+            .expires_at = db::now() - 1;
+        let fresh = start_login(&s, "google", Some("https://evil.test/")).await;
+        let pending = s.pending.lock().expect("pending");
+        assert!(!pending.contains_key(&old));
+        assert_eq!(
+            pending[&fresh].return_to, None,
+            "outside return URL dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_failures_are_bad_gateway() {
+        let (s, base) = mock_state(Setup::default()).await;
+        let csrf = start_login(&s, "google", None).await;
+        let resp = get(
+            &s,
+            &format!("/auth/google/callback?code=bad&state={csrf}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "token exchange fails"
+        );
+
+        let mut endpoints = test_support::oidc(&base);
+        endpoints.userinfo = format!("{base}/garbled");
+        let s = state(Setup {
+            providers: vec![(Provider::Google, endpoints)],
+            ..Setup::default()
+        });
+        let csrf = start_login(&s, "google", None).await;
+        let resp = get(
+            &s,
+            &format!("/auth/google/callback?code=good&state={csrf}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "identity fetch fails"
+        );
+        assert_eq!(body(resp).await, "failed to fetch user identity");
+    }
 }

@@ -22,6 +22,10 @@ time = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[dev-dependencies]
+# Drive the axum router in-process (ServiceExt::oneshot) in the handler tests.
+tower = { version = "0.5", default-features = false, features = ["util"] }
+
 [profile.release]
 lto = true
 codegen-units = 1
