@@ -131,3 +131,155 @@ pub fn delete_session(conn: &Connection, token: &str) -> rusqlite::Result<()> {
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem() -> Connection {
+        open(":memory:").expect("open in-memory database")
+    }
+
+    fn session_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .expect("count sessions")
+    }
+
+    #[test]
+    fn open_creates_schema_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("oauth-shim-db-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("shim.db");
+        let path = path.to_str().expect("utf-8 path");
+        let conn = open(path).expect("first open");
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .expect("journal mode");
+        assert_eq!(mode, "wal");
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .expect("foreign keys");
+        assert_eq!(fk, 1);
+        upsert_user(&conn, "google", "s", None, None, false).expect("insert");
+        drop(conn);
+        // A second open keeps the existing rows (CREATE ... IF NOT EXISTS).
+        let conn = open(path).expect("second open");
+        let users: i64 = conn
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .expect("count users");
+        assert_eq!(users, 1);
+        drop(conn);
+        std::fs::remove_dir_all(&dir).expect("clean up temp dir");
+    }
+
+    #[test]
+    fn upsert_inserts_then_updates_the_same_row() {
+        let conn = mem();
+        let first = upsert_user(
+            &conn,
+            "github",
+            "42",
+            Some("a@example.com"),
+            Some("A"),
+            false,
+        )
+        .expect("insert");
+        assert_eq!(first.provider, "github");
+        assert_eq!(first.email.as_deref(), Some("a@example.com"));
+        assert_eq!(first.name.as_deref(), Some("A"));
+        assert!(!first.is_admin);
+
+        let second =
+            upsert_user(&conn, "github", "42", Some("b@example.com"), None, true).expect("update");
+        assert_eq!(
+            second.id, first.id,
+            "same provider+subject is the same user"
+        );
+        assert_eq!(second.email.as_deref(), Some("b@example.com"));
+        assert_eq!(second.name, None);
+        assert!(second.is_admin);
+    }
+
+    #[test]
+    fn same_subject_at_another_provider_is_another_user() {
+        let conn = mem();
+        let g = upsert_user(&conn, "google", "1", None, None, false).expect("google");
+        let m = upsert_user(&conn, "microsoft", "1", None, None, false).expect("microsoft");
+        assert_ne!(g.id, m.id);
+    }
+
+    #[test]
+    fn session_resolves_to_its_user_and_stores_only_a_hash() {
+        let conn = mem();
+        let user =
+            upsert_user(&conn, "google", "s1", Some("u@example.com"), None, true).expect("user");
+        create_session(&conn, user.id, "secret-token").expect("session");
+
+        let found = user_for_token(&conn, "secret-token")
+            .expect("query")
+            .expect("session exists");
+        assert_eq!(found.id, user.id);
+        assert_eq!(found.email.as_deref(), Some("u@example.com"));
+        assert!(found.is_admin);
+
+        let (stored, created, expires): (String, i64, i64) = conn
+            .query_row(
+                "SELECT token_hash, created_at, expires_at FROM sessions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("session row");
+        assert_ne!(stored, "secret-token");
+        assert_eq!(stored, hash_token("secret-token"));
+        assert_eq!(stored.len(), 64, "hex-encoded SHA-256");
+        assert_eq!(expires - created, SESSION_TTL_SECS);
+
+        assert!(user_for_token(&conn, "other-token")
+            .expect("query")
+            .is_none());
+    }
+
+    #[test]
+    fn expired_sessions_do_not_resolve_and_are_cleaned_up() {
+        let conn = mem();
+        let user = upsert_user(&conn, "google", "s1", None, None, false).expect("user");
+        conn.execute(
+            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?1, ?2, 0, ?3)",
+            params![hash_token("old"), user.id, now() - 1],
+        )
+        .expect("expired session");
+        assert!(user_for_token(&conn, "old").expect("query").is_none());
+
+        create_session(&conn, user.id, "new").expect("new session");
+        assert_eq!(session_count(&conn), 1, "the expired row was removed");
+        assert!(user_for_token(&conn, "new").expect("query").is_some());
+    }
+
+    #[test]
+    fn delete_session_logs_out_only_that_token() {
+        let conn = mem();
+        let user = upsert_user(&conn, "google", "s1", None, None, false).expect("user");
+        create_session(&conn, user.id, "one").expect("one");
+        create_session(&conn, user.id, "two").expect("two");
+        delete_session(&conn, "one").expect("delete");
+        assert!(user_for_token(&conn, "one").expect("query").is_none());
+        assert!(user_for_token(&conn, "two").expect("query").is_some());
+        delete_session(&conn, "never-existed").expect("deleting a missing token is fine");
+    }
+
+    #[test]
+    fn deleting_a_user_cascades_to_its_sessions() {
+        let conn = mem();
+        let user = upsert_user(&conn, "google", "s1", None, None, false).expect("user");
+        create_session(&conn, user.id, "tok").expect("session");
+        conn.execute("DELETE FROM users WHERE id = ?1", params![user.id])
+            .expect("delete user");
+        assert_eq!(session_count(&conn), 0);
+    }
+
+    #[test]
+    fn session_needs_an_existing_user() {
+        let conn = mem();
+        assert!(create_session(&conn, 999, "tok").is_err());
+    }
+}

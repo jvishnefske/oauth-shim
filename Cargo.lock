@@ -788,6 +788,7 @@ dependencies = [
  "sha2",
  "time",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]
