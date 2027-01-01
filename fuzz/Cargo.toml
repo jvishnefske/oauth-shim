@@ -40,3 +40,10 @@ path = "fuzz_targets/html_escape.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "secure_cookies"
+path = "fuzz_targets/secure_cookies.rs"
+test = false
+doc = false
+bench = false

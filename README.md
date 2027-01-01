@@ -38,7 +38,7 @@ Intended use: sit in front of (or beside) an internal tool that needs "log in as
 
 ## Configuration (env vars)
 
-- `BASE_URL` — public URL; must match registered redirect URIs. `https://` ⇒ `Secure` cookies.
+- `BASE_URL` — public URL; must match registered redirect URIs. It must be `https://` (or `http://` on `localhost`/loopback for development): the session cookie is always `Secure`, so the server refuses to start with any other URL.
 - `ADMIN_EMAILS` — comma-separated, case-insensitive.
 - `GOOGLE_/MICROSOFT_/GITHUB_CLIENT_ID` + `_CLIENT_SECRET` — a provider is enabled only when both are set.
 - `DB_PATH` (default `/data/shim.db`), `LISTEN_ADDR` (default `0.0.0.0:8080`), `RUST_LOG`.
@@ -47,7 +47,7 @@ Intended use: sit in front of (or beside) an internal tool that needs "log in as
 
 - **Authorization-code flow with PKCE (S256)** on every provider.
 - **CSRF protection**: random `state` is stored server-side with a 10-minute TTL and consumed once.
-- **Opaque sessions**: 256-bit random token in an `HttpOnly`, `SameSite=Lax` (and `Secure` under HTTPS) cookie; only the SHA-256 hash is stored in SQLite. 8-hour TTL; expired rows are purged opportunistically.
+- **Opaque sessions**: 256-bit random token in an `HttpOnly`, `SameSite=Lax` `Secure` cookie; only the SHA-256 hash is stored in SQLite. 8-hour TTL; expired rows are purged opportunistically.
 - **No tokens persisted**: provider access tokens are used once to fetch identity and discarded.
 - **GitHub email**: falls back to the *verified primary* address from `/user/emails`; unverified addresses never grant admin.
 - **Container hardening**: static musl binary in a `scratch` image, non-root (`65534`), `read_only` rootfs, all capabilities dropped; TLS roots are compiled in (webpki), so no system CA store is needed.
